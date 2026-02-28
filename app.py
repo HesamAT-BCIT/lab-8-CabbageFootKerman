@@ -1,21 +1,20 @@
 from __future__ import annotations
-
+import requests
 from typing import Optional, Tuple, Union
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, Response
 from flask.typing import ResponseReturnValue
 import firebase_admin
+from firebase_admin import auth as firebase_auth
 from firebase_admin import credentials, firestore
 from firebase_admin.firestore import DocumentReference
 import os
+from functools import wraps
+from dotenv import load_dotenv
+load_dotenv()
+
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET_KEY", "dev-secret-key")
-
-# A dummy user for the login. 
-dummy_user = {
-    "username": "student",
-    "password": "secret"
-}
 
 # Initialize Firestore
 if not firebase_admin._apps:
@@ -24,23 +23,46 @@ if not firebase_admin._apps:
     firebase_admin.initialize_app(cred)
 db = firestore.client()
 
+def firebase_email_password_login(email: str, password: str) -> dict:
+    """Login via Firebase Identity Toolkit REST API. Returns JSON including idToken."""
+    api_key = os.getenv("FIREBASE_WEB_API_KEY")
+    if not api_key:
+        raise RuntimeError("FIREBASE_WEB_API_KEY is not set")
+
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={api_key}"
+    payload = {
+        "email": email,
+        "password": password,
+        "returnSecureToken": True
+    }
+
+    r = requests.post(url, json=payload, timeout=10)
+    data = r.json()
+
+    if r.status_code != 200:
+        # Firebase returns useful error info inside data["error"]
+        msg = data.get("error", {}).get("message", "UNKNOWN_ERROR")
+        raise ValueError(msg)
+
+    return data
+
 def get_current_user():
-    """Return the currently logged-in username (or None).
-
-    Uses session data set during `/login`. This keeps all login checks
-    consistent in one place.
-    """
-    if not session.get("logged_in"):
-        return None
-    return session.get("username")
-
+    return session.get("uid")
 
 def get_user_or_401():
     """Return the current API user or an Unauthorized response."""
-    current_user = get_current_user()
-    if not current_user:
+    auth_header = request.headers.get("Authorization", "")
+
+    if not auth_header.startswith("Bearer "):
         return jsonify({"error": "Unauthorized"}), 401
-    return current_user
+
+    token = auth_header.split(" ")[1]
+
+    try:
+        decoded_token = firebase_auth.verify_id_token(token)
+        return decoded_token["uid"]
+    except Exception:
+        return jsonify({"error": "Unauthorized"}), 401
 
 
 def get_profile_doc_ref(username: str):
@@ -88,6 +110,21 @@ def set_profile(username: str, profile_data: dict[str, str], *, merge: bool):
     get_profile_doc_ref(username).set(profile_data, merge=merge)
 
 # --- Web Routes ---
+def require_api_key(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        expected_key = os.environ.get("SENSOR_API_KEY")
+        provided_key = request.headers.get("X-API-Key")
+
+        if not expected_key:
+            # Server misconfigured
+            return jsonify({"error": "Server API key not configured"}), 500
+
+        if not provided_key or provided_key != expected_key:
+            return jsonify({"error": "Unauthorized"}), 401
+
+        return f(*args, **kwargs)
+    return decorated_function
 
 @app.route("/")
 def home():
@@ -104,15 +141,21 @@ def login():
     if request.method == "GET":
         return render_template("login.html")
 
-    username = request.form.get("username")
+    email = request.form.get("email")
     password = request.form.get("password")
 
-    if username == dummy_user["username"] and password == dummy_user["password"]:
-        session["logged_in"] = True
-        session["username"] = username
-        return redirect(url_for("home"))
+    try:
+        data = firebase_email_password_login(email, password)
 
-    return render_template("login.html", error="Invalid credentials. Try again.")
+        id_token = data["idToken"]
+        decoded_token = firebase_auth.verify_id_token(id_token)
+
+        # Store UID instead of dummy username
+        session["uid"] = decoded_token["uid"]
+
+        return redirect(url_for("home"))
+    except Exception as e:
+        return render_template("login.html", error="Invalid credentials. Try again.")
 
 
 @app.route("/logout")
@@ -148,6 +191,25 @@ def profile():
 
 
 # --- API Routes ---
+
+@app.route("/api/sensor_data", methods=["POST"])
+@require_api_key
+def sensor_data():
+    return jsonify({"message": "Sensor data accepted"}), 200
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = request.get_json(silent=True) or {}
+    email = data.get("email")
+    password = data.get("password")
+    if not email or not password:
+        return jsonify({"error": "Missing email or password"}), 400
+
+    try:
+        res = firebase_email_password_login(email, password)
+        return jsonify({"token": res["idToken"]}), 200
+    except Exception:
+        return jsonify({"error": "Invalid credentials"}), 401
 
 @app.get("/api/profile")
 def api_get_profile():
@@ -203,21 +265,38 @@ def api_update_profile():
     if not data:
         return jsonify({"error": "Request body cannot be empty"}), 400
 
-    first_name = data.get("first_name")
-    last_name = data.get("last_name")
-    student_id = data.get("student_id")
+    errors = []
 
-    # Prepare the update data (only include provided fields)
+    allowed_fields = {"first_name", "last_name", "student_id"}
+    unknown_fields = [k for k in data.keys() if k not in allowed_fields]
+    if unknown_fields:
+        errors.append(f"Unknown fields: {', '.join(sorted(unknown_fields))}")
+
     update_data = {}
-    if first_name is not None:
-        update_data["first_name"] = first_name.strip() if first_name else ""
-    if last_name is not None:
-        update_data["last_name"] = last_name.strip() if last_name else ""
-    if student_id is not None:
-        update_data["student_id"] = str(student_id).strip() if student_id else ""
+
+    if "first_name" in data:
+        v = (data.get("first_name") or "").strip()
+        if len(v) > 50:
+            errors.append("first_name must be 50 characters or fewer")
+        update_data["first_name"] = v
+
+    if "last_name" in data:
+        v = (data.get("last_name") or "").strip()
+        if len(v) > 50:
+            errors.append("last_name must be 50 characters or fewer")
+        update_data["last_name"] = v
+
+    if "student_id" in data:
+        v = str(data.get("student_id") or "").strip()
+        if not (len(v) in (8, 9) and v.isalnum()):
+            errors.append("student_id must be exactly 8 or 9 alphanumeric characters")
+        update_data["student_id"] = v
 
     if not update_data:
-        return jsonify({"error": "No updatable fields provided"}), 400
+        errors.append("No updatable fields provided")
+
+    if errors:
+        return jsonify({"errors": errors}), 400
 
     # Merge update into existing document (or create if missing).
     set_profile(username, update_data, merge=True)
@@ -237,6 +316,30 @@ def api_delete_profile():
     get_profile_doc_ref(username).delete()
     return jsonify({"message": "Profile deleted successfully"}), 200
 
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "POST":
+        email = request.form.get("email")
+        password = request.form.get("password")
+
+        try:
+            user = firebase_auth.create_user(
+                email=email,
+                password=password
+            )
+            return f"User created successfully: {user.uid}"
+        except Exception as e:
+            return f"Error creating user: {str(e)}", 400
+
+    return """
+        <h2>Sign Up</h2>
+        <form method="post">
+            Email: <input type="email" name="email"><br>
+            Password: <input type="password" name="password"><br>
+            <button type="submit">Create Account</button>
+        </form>
+    """
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
